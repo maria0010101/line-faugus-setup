@@ -1,0 +1,122 @@
+#!/bin/bash
+# LINE（Faugus / Proton）DLL 簽署工具，Proton 更新後執行一次。
+# 做法參考 https://github.com/maker181/LineMessenger_Wine 的 fix_line_wine.sh
+# 用法：line-wine-resign [--check] [--no-pause]
+#   --check     只檢查，不修改任何檔案
+#   --no-pause  結束時不等待按 Enter
+
+CONF="$HOME/.config/line-faugus.conf"
+ENV_PROTON="$PROTON_DIR"; ENV_PREFIX="$PREFIX"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+PROTON_DIR="${ENV_PROTON:-${PROTON_DIR:-$HOME/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest}}"
+PREFIX="${ENV_PREFIX:-${PREFIX:-$HOME/Faugus/default}}"
+export WORK="$HOME/.wine_line_fix_cert"
+KEEP_BACKUPS=2
+JOBS=$(nproc)
+
+CHECK_ONLY=0; PAUSE=1
+for a in "$@"; do
+    case "$a" in
+        --check) CHECK_ONLY=1 ;;
+        --no-pause) PAUSE=0 ;;
+        *) echo "用法：${0##*/} [--check] [--no-pause]"; exit 2 ;;
+    esac
+done
+
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; BLUE=$'\033[0;34m'; NC=$'\033[0m'
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+finish() {
+    if [ $PAUSE -eq 1 ] && [ -t 0 ]; then echo; read -rp "按 Enter 關閉視窗…" _; fi
+    exit "$1"
+}
+fail_exit() { echo "${RED}$*${NC}"; finish 1; }
+
+echo "${BLUE}=== LINE（Faugus / Proton）DLL 簽署工具 ===${NC}"
+for c in openssl osslsigncode tar file pgrep; do
+    command -v "$c" >/dev/null || fail_exit "缺少必要工具：$c"
+done
+WINE_LIB="$PROTON_DIR/files/lib/wine"
+[ -d "$WINE_LIB/x86_64-windows" ] || fail_exit "找不到 Proton：$PROTON_DIR"
+echo "Proton：$PROTON_DIR"
+[ -f "$PROTON_DIR/version" ] && echo "版本：  $(cat "$PROTON_DIR/version")"
+echo "Prefix：$PREFIX"; echo
+
+if [ $CHECK_ONLY -eq 0 ] && pgrep -f '[\\/](LINE|LineLauncher|LineInst|LineMediaPlayer)\.exe' >/dev/null; then
+    fail_exit "LINE 正在執行，請先完全關閉（含系統匣）再簽署。"
+fi
+
+# 自簽憑證：沿用既有的，不存在才產生
+if [ ! -f "$WORK/codesign.key" ] || [ ! -f "$WORK/codesign.crt" ]; then
+    [ $CHECK_ONLY -eq 1 ] && fail_exit "尚未產生憑證，表示還沒簽署過。"
+    echo "產生自簽憑證…"
+    mkdir -p "$WORK"
+    openssl req -x509 -new -nodes -sha256 -days 3650 -newkey rsa:2048 \
+        -subj '/C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows' \
+        -addext 'subjectAltName=DNS:microsoft.com' \
+        -keyout "$WORK/codesign.key" -out "$WORK/codesign.crt" 2>/dev/null || fail_exit "憑證產生失敗"
+fi
+chmod 600 "$WORK/codesign.key"
+
+# 輸出 S=已簽署、T=需簽署；無法簽署或會被 Proton 覆蓋的檔案不輸出
+classify() {
+    file -b "$1" | grep -q '^PE32' || return 0    # 16 位元舊格式無法簽署
+    if [[ "$1" == "$PREFIX"/* ]]; then             # Proton 每次啟動都會重新複製
+        case "${1##*/}" in
+            d3d9.dll|d3d10core.dll|d3d11.dll|d3d12.dll|d3d12core.dll|dxgi.dll|openvr_api_dxvk.dll|amdxcffx64.dll) return 0 ;;
+        esac
+    fi
+    if osslsigncode verify -in "$1" -CAfile "$WORK/codesign.crt" >/dev/null 2>&1; then
+        printf 'S\t%s\n' "$1"
+    else
+        printf 'T\t%s\n' "$1"
+    fi
+}
+sign_one() {
+    if osslsigncode sign -certs "$WORK/codesign.crt" -key "$WORK/codesign.key" \
+            -in "$1" -out "$1.signed" >/dev/null 2>&1 \
+        && chmod --reference="$1" "$1.signed" && mv -f "$1.signed" "$1"; then
+        printf 'S\t%s\n' "$1"
+    else
+        rm -f "$1.signed"; printf 'F\t%s\n' "$1"
+    fi
+}
+export PREFIX; export -f classify sign_one
+
+echo "${YELLOW}[1/3] 檢查 DLL 簽署狀態…${NC}"
+{
+    find "$WINE_LIB/i386-windows" "$WINE_LIB/x86_64-windows" -maxdepth 1 -name '*.dll' -type f -print0
+    for d in system32 syswow64; do
+        [ -d "$PREFIX/drive_c/windows/$d" ] \
+            && find "$PREFIX/drive_c/windows/$d" -maxdepth 1 -iname '*.dll' -type f -print0
+    done
+} | xargs -0 -r -n 1 -P "$JOBS" bash -c 'classify "$1"' _ > "$TMP/state"
+already=$(grep -c '^S' "$TMP/state"); sed -n 's/^T\t//p' "$TMP/state" > "$TMP/todo"
+todo=$(wc -l < "$TMP/todo")
+echo "  已簽署：$already，需簽署：$todo"
+[ $((already + todo)) -gt 0 ] || fail_exit "沒有找到任何 DLL。"
+
+if [ "$todo" -eq 0 ]; then echo "${GREEN}全部 DLL 都已簽署，不需處理。${NC}"; finish 0; fi
+if [ $CHECK_ONLY -eq 1 ]; then echo "（--check：未修改任何檔案）"; finish 0; fi
+
+echo "${YELLOW}[2/3] 備份將被修改的檔案…${NC}"
+BK="$WORK/resign-backup-$(date +%Y%m%d-%H%M%S).tar"
+if ! tar -cPf "$BK" -T "$TMP/todo" || [ "$(tar -tPf "$BK" | wc -l)" -ne "$todo" ]; then
+    rm -f "$BK"; fail_exit "備份失敗，未進行任何簽署。"
+fi
+echo "  $BK（$(du -h "$BK" | cut -f1)）"
+
+echo "${YELLOW}[3/3] 簽署中…${NC}"
+tr '\n' '\0' < "$TMP/todo" | xargs -0 -r -n 1 -P "$JOBS" bash -c 'sign_one "$1"' _ > "$TMP/result"
+done_n=$(grep -c '^S' "$TMP/result"); fail_n=$((todo - done_n))
+sed -n 's/^F\t/  失敗：/p' "$TMP/result"
+# 只保留最近幾份本工具的備份
+find "$WORK" -maxdepth 1 -name 'resign-backup-*.tar' | sort -r | tail -n +$((KEEP_BACKUPS + 1)) \
+    | while IFS= read -r old; do rm -f "$old"; done
+
+echo "${GREEN}完成：簽署 $done_n 個，先前已簽署 $already 個，失敗 $fail_n 個${NC}"
+echo "還原（僅限同一版 Proton）：tar -xPf \"$BK\""
+[ $PAUSE -eq 1 ] && command -v notify-send >/dev/null \
+    && notify-send "LINE DLL 簽署完成" "簽署 $done_n 個，失敗 $fail_n 個"
+[ "$fail_n" -eq 0 ] && finish 0 || finish 1

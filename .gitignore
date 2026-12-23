@@ -1,0 +1,10 @@
+# 不上傳安裝檔、字型、憑證與備份
+*.exe
+*.dll
+*.ttc
+*.ttf
+*.key
+*.crt
+*.tar
+*.log
+*.bak
